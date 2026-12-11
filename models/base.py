@@ -65,6 +65,8 @@ class NPConfig:
     n_latent_slots: int = 1            # K slots for pooling: (1, K, r_dim) queries or K channel groups
     posterior_max_targets: Optional[int] = None
     min_latent_var: float = 1e-4
+    poe_target_init_var: float = 10.0  # start target expert wide so context learns first during warmup
+    poe_target_min_var: float = 1e-3   # cap target precision so it cannot drown out the context expert
 
     # Attention (AttentiveNP, TNP, SenseiverNP)
     num_heads: int = 8
@@ -197,15 +199,15 @@ class XEncoder(nn.Module):
 class LatentEncoder(nn.Module):
     """Pooled representation (B, n_latent_slots * r_dim) -> Normal over z, (B, z_dim)."""
 
-    def __init__(self, cfg: NPConfig):
+    def __init__(self, cfg: NPConfig, init_var: float = 1.0, min_var: Optional[float] = None):
         super().__init__()
         in_dim = cfg.n_latent_slots * cfg.r_dim
         self.net = MLP(in_dim, 2 * cfg.z_dim, hidden_dim=cfg.hidden_dim, n_hidden=cfg.n_hidden,
                        activation=cfg.activation, norm=cfg.norm)
-        self.min_var = cfg.min_latent_var
-        with torch.no_grad():  # start with unit variance
+        self.min_var = cfg.min_latent_var if min_var is None else min_var
+        with torch.no_grad():
             self.net.head.weight[cfg.z_dim:].mul_(0.1)
-            self.net.head.bias[cfg.z_dim:].fill_(inverse_softplus(1.0 - self.min_var))
+            self.net.head.bias[cfg.z_dim:].fill_(inverse_softplus(max(init_var - self.min_var, 1e-4)))
 
     def forward(self, r: Tensor) -> Normal:
         mu, raw = self.net(r).chunk(2, dim=-1)
@@ -258,17 +260,27 @@ class NeuralProcess(nn.Module, ABC):
         self.x_encoder = XEncoder(cfg)
         self.y_embed = nn.Linear(cfg.y_dim, cfg.r_dim)  # so y is not drowned out by e(x)
         self.xy_encoder = MLP(2 * cfg.r_dim, cfg.r_dim, n_hidden=cfg.n_hidden, **mlp_kwargs)
-        if cfg.pooling not in ("mean", "attention", "bayesian"):
-            raise ValueError(f"pooling must be 'mean', 'attention' or 'bayesian', got {cfg.pooling!r}")
+        if cfg.pooling not in ("mean", "attention", "poe_attention", "bayesian"):
+            raise ValueError(f"pooling must be 'mean', 'attention', 'poe_attention' or 'bayesian', got {cfg.pooling!r}")
         bayesian = cfg.use_latent and cfg.pooling == "bayesian"
         self.latent_encoder = LatentEncoder(cfg) if cfg.use_latent and not bayesian else None
         self.bayesian_aggregation = BayesianAggregation(cfg) if bayesian else None
 
-        if cfg.use_latent and cfg.pooling == "attention":
-            # K = n_latent_slots learned queries of shape (1, K, r_dim)
+        if cfg.use_latent and cfg.pooling in ("attention", "poe_attention"):
+            # Context pooler (used for prior in both training and inference)
             self.pool_query = nn.Parameter(torch.empty(1, cfg.n_latent_slots, cfg.r_dim))
             nn.init.xavier_uniform_(self.pool_query)
             self.pool_attention = MultiheadAttention(cfg.r_dim, cfg.num_heads, cfg.dropout)
+            if cfg.pooling == "poe_attention":
+                self.pool_norm = nn.LayerNorm(cfg.r_dim)
+                # Dedicated target pooler (used only during training to form the PoE posterior)
+                self.target_pool_query = nn.Parameter(torch.empty(1, cfg.n_latent_slots, cfg.r_dim))
+                nn.init.xavier_uniform_(self.target_pool_query)
+                self.target_pool_attention = MultiheadAttention(cfg.r_dim, cfg.num_heads, cfg.dropout)
+                self.target_pool_norm = nn.LayerNorm(cfg.r_dim)
+                self.target_latent_encoder = LatentEncoder(
+                    cfg, init_var=cfg.poe_target_init_var, min_var=cfg.poe_target_min_var
+                )
         elif cfg.use_latent and cfg.pooling == "mean":
             if cfg.n_latent_slots > 1:
                 self.mean_pre_proj = nn.Sequential(
@@ -311,11 +323,13 @@ class NeuralProcess(nn.Module, ABC):
 
     def aggregate(self, points: Tensor, mask: Mask = None) -> Tensor:
         """A point set (B, N, r_dim) -> one vector (B, n_latent_slots * r_dim), as set by cfg.pooling."""
-        if self.cfg.pooling == "attention":
-            query = self.pool_query.expand(points.shape[0], -1, -1)          # (B, K, r_dim)
-            out = self.pool_attention(query, points, points, key_padding_mask=mask)  # (B, K, r_dim)
-            return out.flatten(start_dim=1)                                  # (B, K * r_dim)
-        return masked_mean(self.mean_pre_proj(points), mask)                 # (B, K * r_dim)
+        if self.cfg.pooling in ("attention", "poe_attention"):
+            query = self.pool_query.expand(points.shape[0], -1, -1)
+            out = self.pool_attention(query, points, points, key_padding_mask=mask)
+            if self.cfg.pooling == "poe_attention":
+                out = self.pool_norm(out)
+            return out.flatten(start_dim=1)
+        return masked_mean(self.mean_pre_proj(points), mask)
 
     @abstractmethod
     def deterministic_path(self, ex_context: Tensor, s_context: Tensor, ex_target: Tensor,
@@ -345,8 +359,10 @@ class NeuralProcess(nn.Module, ABC):
         z = z_prior = z_posterior = None
         if self.cfg.use_latent:
             z_prior = self.latent_distribution(s_c, s_mask)
-            z_posterior = (self._posterior(ex_c, y_context, context_mask, ex_t, y_target, target_mask)
-                           if y_target is not None else None)
+            z_posterior = (
+                self._posterior(ex_c, y_context, context_mask, ex_t, y_target, target_mask, z_prior=z_prior)
+                if y_target is not None else None
+            )
             if use_posterior is None:
                 use_posterior = self.training and z_posterior is not None
             if use_posterior and z_posterior is None:
@@ -360,13 +376,39 @@ class NeuralProcess(nn.Module, ABC):
     # --- internals ------------------------------------------------------------
 
     def _posterior(self, ex_c: Tensor, y_c: Tensor, mask_c: Mask,
-                   ex_t: Tensor, y_t: Tensor, mask_t: Mask) -> Normal:
+                   ex_t: Tensor, y_t: Tensor, mask_t: Mask,
+                   z_prior: Optional[Normal] = None) -> Normal:
         """q(z | context ∪ target)."""
-        k = self.cfg.posterior_max_targets               # e.g. 512; None = use all targets
+        k = self.cfg.posterior_max_targets
         if k is not None and ex_t.shape[1] > k:
-            keep = torch.randperm(ex_t.shape[1], device=ex_t.device)[:k]
-            ex_t, y_t = ex_t[:, keep], y_t[:, keep]
-            mask_t = mask_t[:, keep] if mask_t is not None else None
+            if mask_t is None:
+                keep = torch.randperm(ex_t.shape[1], device=ex_t.device)[:k]
+                ex_t, y_t = ex_t[:, keep], y_t[:, keep]
+            else:
+                # Put padded slots last so real targets are always selected first
+                scores = torch.rand(mask_t.shape, device=ex_t.device).masked_fill(mask_t, 2.0)
+                keep = scores.topk(k, dim=1, largest=False).indices
+                ex_t = ex_t.gather(1, keep.unsqueeze(-1).expand(-1, -1, ex_t.shape[-1]))
+                y_t = y_t.gather(1, keep.unsqueeze(-1).expand(-1, -1, y_t.shape[-1]))
+                mask_t = mask_t.gather(1, keep)
+
+        if self.cfg.pooling == "poe_attention":
+            assert z_prior is not None
+            summary_t, summary_t_mask = self.summarize(ex_t, y_t, mask_t)
+            pts_t = self.pool_points(summary_t)
+            q_t = self.target_pool_query.expand(pts_t.shape[0], -1, -1)
+            pooled_t = self.target_pool_norm(
+                self.target_pool_attention(q_t, pts_t, pts_t, key_padding_mask=summary_t_mask)
+            ).flatten(start_dim=1)
+            z_t = self.target_latent_encoder(pooled_t)
+
+            prec_c = 1.0 / z_prior.variance.clamp(min=self.cfg.min_latent_var)
+            prec_t = 1.0 / z_t.variance.clamp(min=self.cfg.poe_target_min_var)
+            prec_post = prec_c + prec_t
+            var_post = (1.0 / prec_post).clamp(min=self.cfg.min_latent_var)
+            mu_post = (prec_c * z_prior.loc + prec_t * z_t.loc) / prec_post
+            return Normal(mu_post, var_post.sqrt())
+
         if self.cfg.target_includes_context:
             ex, y, mask = ex_t, y_t, mask_t
         else:
