@@ -59,14 +59,15 @@ class NPConfig:
 
     # Latent variable
     use_latent: bool = True            # False: conditional NP (no z; loss = NLL only)
-    pooling: str = "mean"              # how the context gives q(z): "mean", "attention" or "bayesian"
+    pooling: str = "mean"              # how the context gives q(z): "mean", "attention", "poe_attention" or "bayesian"
                                        # "attention": cross-attention with learned queries (PMA);
+                                       # "poe_attention": PMA context prior fused via PoE with a target PMA expert;
                                        # "bayesian": precision-weighted Gaussian update (Volpp et al.)
     n_latent_slots: int = 1            # K slots for pooling: (1, K, r_dim) queries or K channel groups
     posterior_max_targets: Optional[int] = None
     min_latent_var: float = 1e-4
-    poe_target_init_var: float = 10.0  # start target expert wide so context learns first during warmup
-    poe_target_min_var: float = 1e-3   # cap target precision so it cannot drown out the context expert
+    poe_target_init_var: float = 1.0   # match context prior init_var (1.0) so target expert gets equal gradients
+    poe_target_min_var: float = 1e-4   # match min_latent_var so context precision cannot drown out target precision
 
     # Attention (AttentiveNP, TNP, SenseiverNP)
     num_heads: int = 8
@@ -205,6 +206,8 @@ class LatentEncoder(nn.Module):
         self.net = MLP(in_dim, 2 * cfg.z_dim, hidden_dim=cfg.hidden_dim, n_hidden=cfg.n_hidden,
                        activation=cfg.activation, norm=cfg.norm)
         self.min_var = cfg.min_latent_var if min_var is None else min_var
+        if init_var <= self.min_var:
+            raise ValueError(f"init_var ({init_var}) must be larger than min_var ({self.min_var})")
         with torch.no_grad():
             self.net.head.weight[cfg.z_dim:].mul_(0.1)
             self.net.head.bias[cfg.z_dim:].fill_(inverse_softplus(max(init_var - self.min_var, 1e-4)))
@@ -231,6 +234,9 @@ class BayesianAggregation(nn.Module):
         with torch.no_grad():  # points start uninformative (large variance), so q(z) starts wide
             self.net.head.weight[slot_dim:].mul_(0.1)
             self.net.head.bias[slot_dim:].fill_(inverse_softplus(init_point_var))
+            if self.post_proj is not None:
+                self.post_proj.weight[cfg.z_dim:].mul_(0.1)
+                self.post_proj.bias[cfg.z_dim:].fill_(inverse_softplus(max(1.0 - self.min_var, 1e-4)))
 
     def forward(self, points: Tensor, mask: Mask = None) -> Normal:
         r, raw = self.net(points).chunk(2, dim=-1)                           # (B, N, K * z_dim) each
@@ -238,7 +244,7 @@ class BayesianAggregation(nn.Module):
         if mask is not None:
             precision = precision.masked_fill(mask.unsqueeze(-1), 0.0)      # padding adds nothing
         prior_var = self.min_var + F.softplus(self.prior_raw_var)
-        var = 1.0 / (1.0 / prior_var + precision.sum(dim=1))                 # (B, K * z_dim)
+        var = (1.0 / (1.0 / prior_var + precision.sum(dim=1))).clamp(min=self.min_var)  # (B, K * z_dim)
         mean = self.prior_mean + var * (precision * (r - self.prior_mean)).sum(dim=1)
         if self.post_proj is not None:
             mean, raw_z = self.post_proj(torch.cat([mean, var.log()], dim=-1)).chunk(2, dim=-1)
@@ -262,6 +268,14 @@ class NeuralProcess(nn.Module, ABC):
         self.xy_encoder = MLP(2 * cfg.r_dim, cfg.r_dim, n_hidden=cfg.n_hidden, **mlp_kwargs)
         if cfg.pooling not in ("mean", "attention", "poe_attention", "bayesian"):
             raise ValueError(f"pooling must be 'mean', 'attention', 'poe_attention' or 'bayesian', got {cfg.pooling!r}")
+        if cfg.use_latent and cfg.pooling == "poe_attention" and cfg.target_includes_context:
+            warnings.warn(
+                "pooling='poe_attention' multiplies the context expert and target expert together; "
+                "with target_includes_context=True, context points inside x_target/y_target will be "
+                "counted twice in the posterior. Set target_includes_context=False when targets are "
+                "disjoint from context."
+            )
+
         bayesian = cfg.use_latent and cfg.pooling == "bayesian"
         self.latent_encoder = LatentEncoder(cfg) if cfg.use_latent and not bayesian else None
         self.bayesian_aggregation = BayesianAggregation(cfg) if bayesian else None
@@ -380,7 +394,8 @@ class NeuralProcess(nn.Module, ABC):
                    z_prior: Optional[Normal] = None) -> Normal:
         """q(z | context ∪ target)."""
         k = self.cfg.posterior_max_targets
-        if k is not None and ex_t.shape[1] > k:
+        subsampled = k is not None and ex_t.shape[1] > k
+        if subsampled:
             if mask_t is None:
                 keep = torch.randperm(ex_t.shape[1], device=ex_t.device)[:k]
                 ex_t, y_t = ex_t[:, keep], y_t[:, keep]
@@ -409,7 +424,7 @@ class NeuralProcess(nn.Module, ABC):
             mu_post = (prec_c * z_prior.loc + prec_t * z_t.loc) / prec_post
             return Normal(mu_post, var_post.sqrt())
 
-        if self.cfg.target_includes_context:
+        if self.cfg.target_includes_context and not subsampled:
             ex, y, mask = ex_t, y_t, mask_t
         else:
             ex, mask = _concat_sets(ex_c, ex_t, mask_c, mask_t)
