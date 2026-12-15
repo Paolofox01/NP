@@ -59,15 +59,13 @@ class NPConfig:
 
     # Latent variable
     use_latent: bool = True            # False: conditional NP (no z; loss = NLL only)
-    pooling: str = "mean"              # how the context gives q(z): "mean", "attention", "poe_attention" or "bayesian"
-                                       # "attention": cross-attention with learned queries (PMA);
-                                       # "poe_attention": PMA context prior fused via PoE with a target PMA expert;
+    pooling: str = "mean"              # "mean", "attention", "poe_attention" or "bayesian"
+                                       # "attention": cross-attention with learned queries (PMA) on C ∪ T;
+                                       # "poe_attention": shared PMA + LatentEncoder fused with a base prior via PoE;
                                        # "bayesian": precision-weighted Gaussian update (Volpp et al.)
     n_latent_slots: int = 1            # K slots for pooling: (1, K, r_dim) queries or K channel groups
     posterior_max_targets: Optional[int] = None
     min_latent_var: float = 1e-4
-    poe_target_init_var: float = 1.0   # match context prior init_var (1.0) so target expert gets equal gradients
-    poe_target_min_var: float = 1e-4   # match min_latent_var so context precision cannot drown out target precision
 
     # Attention (AttentiveNP, TNP, SenseiverNP)
     num_heads: int = 8
@@ -270,7 +268,7 @@ class NeuralProcess(nn.Module, ABC):
             raise ValueError(f"pooling must be 'mean', 'attention', 'poe_attention' or 'bayesian', got {cfg.pooling!r}")
         if cfg.use_latent and cfg.pooling == "poe_attention" and cfg.target_includes_context:
             warnings.warn(
-                "pooling='poe_attention' multiplies the context expert and target expert together; "
+                "pooling='poe_attention' multiplies the context factor and target factor together; "
                 "with target_includes_context=True, context points inside x_target/y_target will be "
                 "counted twice in the posterior. Set target_includes_context=False when targets are "
                 "disjoint from context."
@@ -281,19 +279,15 @@ class NeuralProcess(nn.Module, ABC):
         self.bayesian_aggregation = BayesianAggregation(cfg) if bayesian else None
 
         if cfg.use_latent and cfg.pooling in ("attention", "poe_attention"):
-            # Context pooler (used for prior in both training and inference)
+            # Shared pooler: used for context prior, and also for the target factor in poe_attention
             self.pool_query = nn.Parameter(torch.empty(1, cfg.n_latent_slots, cfg.r_dim))
             nn.init.xavier_uniform_(self.pool_query)
             self.pool_attention = MultiheadAttention(cfg.r_dim, cfg.num_heads, cfg.dropout)
             if cfg.pooling == "poe_attention":
-                self.pool_norm = nn.LayerNorm(cfg.r_dim)
-                # Dedicated target pooler (used only during training to form the PoE posterior)
-                self.target_pool_query = nn.Parameter(torch.empty(1, cfg.n_latent_slots, cfg.r_dim))
-                nn.init.xavier_uniform_(self.target_pool_query)
-                self.target_pool_attention = MultiheadAttention(cfg.r_dim, cfg.num_heads, cfg.dropout)
-                self.target_pool_norm = nn.LayerNorm(cfg.r_dim)
-                self.target_latent_encoder = LatentEncoder(
-                    cfg, init_var=cfg.poe_target_init_var, min_var=cfg.poe_target_min_var
+                # Explicit base prior p_0(z) = N(mu_0, sigma_0^2); context and target act as likelihood factors
+                self.poe_prior_mean = nn.Parameter(torch.zeros(cfg.z_dim))
+                self.poe_prior_raw_var = nn.Parameter(
+                    torch.full((cfg.z_dim,), inverse_softplus(max(1.0 - cfg.min_latent_var, 1e-4)))
                 )
         elif cfg.use_latent and cfg.pooling == "mean":
             if cfg.n_latent_slots > 1:
@@ -330,9 +324,11 @@ class NeuralProcess(nn.Module, ABC):
         return self.aggregate(self.pool_points(summary), mask)
 
     def latent_distribution(self, summary: Tensor, mask: Mask = None) -> Normal:
-        """q(z | point set): pooling + latent encoder, or the Bayesian aggregation of the points."""
+        """q(z | point set): pooling + latent encoder, PoE with base prior, or Bayesian aggregation."""
         if self.bayesian_aggregation is not None:
             return self.bayesian_aggregation(self.pool_points(summary), mask)
+        if self.cfg.pooling == "poe_attention":
+            return self._poe_fuse([self._poe_factor(summary, mask)])
         return self.latent_encoder(self.pool(summary, mask))
 
     def aggregate(self, points: Tensor, mask: Mask = None) -> Tensor:
@@ -340,8 +336,6 @@ class NeuralProcess(nn.Module, ABC):
         if self.cfg.pooling in ("attention", "poe_attention"):
             query = self.pool_query.expand(points.shape[0], -1, -1)
             out = self.pool_attention(query, points, points, key_padding_mask=mask)
-            if self.cfg.pooling == "poe_attention":
-                out = self.pool_norm(out)
             return out.flatten(start_dim=1)
         return masked_mean(self.mean_pre_proj(points), mask)
 
@@ -372,9 +366,14 @@ class NeuralProcess(nn.Module, ABC):
         s_c, s_mask = self.summarize(ex_c, y_context, context_mask)
         z = z_prior = z_posterior = None
         if self.cfg.use_latent:
-            z_prior = self.latent_distribution(s_c, s_mask)
+            if self.cfg.pooling == "poe_attention":
+                ctx_factor = self._poe_factor(s_c, s_mask)
+                z_prior = self._poe_fuse([ctx_factor])
+            else:
+                ctx_factor = None
+                z_prior = self.latent_distribution(s_c, s_mask)
             z_posterior = (
-                self._posterior(ex_c, y_context, context_mask, ex_t, y_target, target_mask, z_prior=z_prior)
+                self._posterior(ex_c, y_context, context_mask, ex_t, y_target, target_mask, ctx_factor=ctx_factor)
                 if y_target is not None else None
             )
             if use_posterior is None:
@@ -389,9 +388,28 @@ class NeuralProcess(nn.Module, ABC):
 
     # --- internals ------------------------------------------------------------
 
+    def _poe_factor(self, summary: Tensor, mask: Mask = None) -> Tuple[Tensor, Tensor]:
+        """Shared attention pooling + LatentEncoder producing a Gaussian factor (mean, precision)."""
+        dist = self.latent_encoder(self.pool(summary, mask))
+        prec = 1.0 / dist.variance.clamp(min=self.cfg.min_latent_var)
+        return dist.loc, prec
+
+    def _poe_fuse(self, factors: Sequence[Tuple[Tensor, Tensor]]) -> Normal:
+        """Product of Gaussian experts combining learned base prior p_0(z) with (mean, precision) factors."""
+        prior_var = self.cfg.min_latent_var + F.softplus(self.poe_prior_raw_var)
+        prec_0 = 1.0 / prior_var
+        prec_total = prec_0.unsqueeze(0).expand_as(factors[0][1])
+        nat_mean = (self.poe_prior_mean * prec_0).unsqueeze(0).expand_as(factors[0][0])
+        for mu, prec in factors:
+            prec_total = prec_total + prec
+            nat_mean = nat_mean + prec * mu
+        var = (1.0 / prec_total).clamp(min=self.cfg.min_latent_var)
+        mean = nat_mean / prec_total
+        return Normal(mean, var.sqrt())
+
     def _posterior(self, ex_c: Tensor, y_c: Tensor, mask_c: Mask,
                    ex_t: Tensor, y_t: Tensor, mask_t: Mask,
-                   z_prior: Optional[Normal] = None) -> Normal:
+                   ctx_factor: Optional[Tuple[Tensor, Tensor]] = None) -> Normal:
         """q(z | context ∪ target)."""
         k = self.cfg.posterior_max_targets
         subsampled = k is not None and ex_t.shape[1] > k
@@ -408,21 +426,12 @@ class NeuralProcess(nn.Module, ABC):
                 mask_t = mask_t.gather(1, keep)
 
         if self.cfg.pooling == "poe_attention":
-            assert z_prior is not None
+            if ctx_factor is None:
+                summary_c, summary_c_mask = self.summarize(ex_c, y_c, mask_c)
+                ctx_factor = self._poe_factor(summary_c, summary_c_mask)
             summary_t, summary_t_mask = self.summarize(ex_t, y_t, mask_t)
-            pts_t = self.pool_points(summary_t)
-            q_t = self.target_pool_query.expand(pts_t.shape[0], -1, -1)
-            pooled_t = self.target_pool_norm(
-                self.target_pool_attention(q_t, pts_t, pts_t, key_padding_mask=summary_t_mask)
-            ).flatten(start_dim=1)
-            z_t = self.target_latent_encoder(pooled_t)
-
-            prec_c = 1.0 / z_prior.variance.clamp(min=self.cfg.min_latent_var)
-            prec_t = 1.0 / z_t.variance.clamp(min=self.cfg.poe_target_min_var)
-            prec_post = prec_c + prec_t
-            var_post = (1.0 / prec_post).clamp(min=self.cfg.min_latent_var)
-            mu_post = (prec_c * z_prior.loc + prec_t * z_t.loc) / prec_post
-            return Normal(mu_post, var_post.sqrt())
+            tgt_factor = self._poe_factor(summary_t, summary_t_mask)
+            return self._poe_fuse([ctx_factor, tgt_factor])
 
         if self.cfg.target_includes_context and not subsampled:
             ex, y, mask = ex_t, y_t, mask_t
