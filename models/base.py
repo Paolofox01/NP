@@ -70,6 +70,7 @@ class NPConfig:
     # Attention (AttentiveNP, TNP, SenseiverNP)
     num_heads: int = 8
     n_self_attention: int = 1          # AttentiveNP: self-attention layers in the encoder
+    dual_self_attention: bool = False  # AttentiveNP: separate self-attention stacks for deterministic & latent paths
 
     # Transformer models (TNP, SenseiverNP)
     n_blocks: int = 2                  # Transformer blocks (attention + feed-forward)
@@ -315,6 +316,16 @@ class NeuralProcess(nn.Module, ABC):
         """Representation of a point set and its padding mask. Default: one vector per point."""
         return self.encode_points(ex, y, mask), mask
 
+    def summarize_latent(self, ex: Tensor, y: Tensor, mask: Mask = None) -> Tuple[Tensor, Mask]:
+        """Representation of a point set for the latent path. Default: shared with `summarize`."""
+        return self.summarize(ex, y, mask)
+
+    def summarize_context(self, ex: Tensor, y: Tensor, mask: Mask = None) -> Tuple[Tensor, Mask, Optional[Tensor], Mask]:
+        """Summarize the context for deterministic and latent paths: (s_det, det_mask, s_lat, lat_mask).
+        Default: compute `summarize` once and reuse it for both paths."""
+        s, s_mask = self.summarize(ex, y, mask)
+        return s, s_mask, (s if self.cfg.use_latent else None), s_mask
+
     def pool_points(self, summary: Tensor) -> Tensor:
         """The point set (B, N, r_dim) the latent path is computed from. Default: the summary itself."""
         return summary
@@ -363,15 +374,15 @@ class NeuralProcess(nn.Module, ABC):
         x_target = self.x_scaler(x_target, target_mask)
         ex_c, ex_t = self.x_encoder(x_context), self.x_encoder(x_target)
 
-        s_c, s_mask = self.summarize(ex_c, y_context, context_mask)
+        s_det, s_det_mask, s_lat, s_lat_mask = self.summarize_context(ex_c, y_context, context_mask)
         z = z_prior = z_posterior = None
         if self.cfg.use_latent:
             if self.cfg.pooling == "poe_attention":
-                ctx_factor = self._poe_factor(s_c, s_mask)
+                ctx_factor = self._poe_factor(s_lat, s_lat_mask)
                 z_prior = self._poe_fuse([ctx_factor])
             else:
                 ctx_factor = None
-                z_prior = self.latent_distribution(s_c, s_mask)
+                z_prior = self.latent_distribution(s_lat, s_lat_mask)
             z_posterior = (
                 self._posterior(ex_c, y_context, context_mask, ex_t, y_target, target_mask, ctx_factor=ctx_factor)
                 if y_target is not None else None
@@ -382,7 +393,7 @@ class NeuralProcess(nn.Module, ABC):
                 raise ValueError("use_posterior=True needs y_target")
             z = (z_posterior if use_posterior else z_prior).rsample((num_samples,))  # (S, B, z_dim)
 
-        r_t = self.deterministic_path(ex_c, s_c, ex_t, s_mask)
+        r_t = self.deterministic_path(ex_c, s_det, ex_t, s_det_mask)
         y_dist = self._decode(z, r_t, ex_t, x_target, num_samples)
         return NPOutput(y_dist, z_prior, z_posterior)
 
@@ -427,9 +438,9 @@ class NeuralProcess(nn.Module, ABC):
 
         if self.cfg.pooling == "poe_attention":
             if ctx_factor is None:
-                summary_c, summary_c_mask = self.summarize(ex_c, y_c, mask_c)
+                summary_c, summary_c_mask = self.summarize_latent(ex_c, y_c, mask_c)
                 ctx_factor = self._poe_factor(summary_c, summary_c_mask)
-            summary_t, summary_t_mask = self.summarize(ex_t, y_t, mask_t)
+            summary_t, summary_t_mask = self.summarize_latent(ex_t, y_t, mask_t)
             tgt_factor = self._poe_factor(summary_t, summary_t_mask)
             return self._poe_fuse([ctx_factor, tgt_factor])
 
@@ -438,7 +449,7 @@ class NeuralProcess(nn.Module, ABC):
         else:
             ex, mask = _concat_sets(ex_c, ex_t, mask_c, mask_t)
             y = torch.cat([y_c, y_t], dim=1)
-        summary, summary_mask = self.summarize(ex, y, mask)
+        summary, summary_mask = self.summarize_latent(ex, y, mask)
         return self.latent_distribution(summary, summary_mask)
 
     def _decode(self, z: Optional[Tensor], r_t: Tensor, ex_t: Tensor, x_t: Tensor,
